@@ -66,12 +66,31 @@ encoder = Analysis(
     noarchive=False,
 )
 
+LIGHT_EXCLUDES = excludes + ["numpy", "scipy", "flask", "flask_socketio",
+                              "sounddevice", "PIL", "pystray", "tkinter",
+                              "reportlab", "engineio", "socketio", "werkzeug"]
+
+# The supervisor: starts the encoder, starts it again whenever it stops, and
+# ends it if it stops answering. What the logon task, the service, the tray
+# and the instance list all launch.
+supervisor = Analysis(
+    [os.path.join(ROOT, "supervisor.py")],
+    pathex=[ROOT],
+    binaries=[],
+    datas=[],
+    hiddenimports=["audit", "instances"],
+    hookspath=[],
+    runtime_hooks=[],
+    excludes=LIGHT_EXCLUDES,
+    noarchive=False,
+)
+
 tray = Analysis(
     [os.path.join(PACKAGING, "tray", "rdsm_tray.py")],
     pathex=[ROOT, PACKAGING],
     binaries=[],
     datas=[(ICONS, "icons")],
-    hiddenimports=["pystray", "PIL", "PIL.Image"],
+    hiddenimports=["pystray", "PIL", "PIL.Image", "instances"],
     hookspath=[],
     runtime_hooks=[],
     excludes=excludes + ["numpy", "scipy", "flask", "flask_socketio"],
@@ -85,16 +104,18 @@ service = None
 if sys.platform == "win32":
     try:
         import win32serviceutil  # noqa: F401
+        # The service runs the supervisor, which starts rds-master.exe beside
+        # it - so it no longer carries the encoder itself.
         service = Analysis(
             [os.path.join(PACKAGING, "windows", "rds_service.py")],
             pathex=[ROOT, PACKAGING],
             binaries=[],
-            datas=datas,
-            hiddenimports=hiddenimports + ["win32timezone", "servicemanager",
-                                           "win32service", "win32event"],
+            datas=[],
+            hiddenimports=["supervisor", "audit", "instances", "win32timezone",
+                           "servicemanager", "win32service", "win32event"],
             hookspath=[],
             runtime_hooks=[],
-            excludes=excludes,
+            excludes=LIGHT_EXCLUDES,
             noarchive=False,
         )
     except ImportError:
@@ -102,6 +123,7 @@ if sys.platform == "win32":
               "Session mode will still work.")
 
 parts = [(encoder, "rds-master", "rds-master"),
+         (supervisor, "rds-master-supervisor", "rds-master-supervisor"),
          (tray, "rds-master-tray", "rds-master-tray")]
 if service is not None:
     parts.append((service, "rds-master-service", "rds-master-service"))
@@ -138,7 +160,21 @@ tray_exe = EXE(
     icon=icon,
 )
 
+supervisor_exe = EXE(
+    PYZ(supervisor.pure), supervisor.scripts, [],
+    exclude_binaries=True,
+    name="rds-master-supervisor",
+    debug=False,
+    strip=False,
+    upx=False,
+    # No console: nothing for anyone to close by accident. It writes
+    # supervisor.log and encoder.log in the data directory instead.
+    console=False,
+    icon=icon,
+)
+
 collected = [encoder_exe, encoder.binaries, encoder.datas,
+             supervisor_exe, supervisor.binaries, supervisor.datas,
              tray_exe, tray.binaries, tray.datas]
 
 if service is not None:

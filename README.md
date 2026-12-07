@@ -44,6 +44,26 @@ A work-in-progress open-source webUI based RDS encoder. Ships with a lightweight
 
 - Dynamic PS/RT editing with simple timed sequencing and centering options.
 
+  **Timed sequences.** `6s: MPB R2 3s: BOOST FM` shows each entry for its own duration;
+  `MPB R2 / 3s: BOOST FM` does the same with a separator. Any entry can take its text from a
+  file (`\r"C:\path\now.txt"`, or `\R"..."` upper-cased) or a URL (`\w"https://..."`):
+
+  ```
+  6s: MPB R2 3s: \w"https://streaming.example.net/api/now-playing"
+  ```
+
+  The field is split into entries first and each entry's source fetched on its own, so
+  fetched text is only ever text - a now-playing `AC/DC - Thunderstruck` is not cut at the
+  slash. An entry whose source cannot be fetched keeps its last good text; one that has
+  never been fetched is left out while the others carry on. A source pattern never reaches
+  air, and nothing is fetched on the thread that builds the groups. A duration-looking word
+  in plain text (`the 80s: greatest hits`) is only read as a duration when the field itself
+  starts with one.
+
+  Every outbound fetch uses this machine's certificate roots and certifi's together, so an
+  `https://` source works on a machine whose Windows store has never fetched the root that
+  server chains to.
+
 - Date/time placeholders in PS, Long PS, RT, eRT and PTYN:
 
 | Token | Meaning | Example |
@@ -303,6 +323,44 @@ pip install -r requirements.txt
    UECP over WebSocket; the TCP listener works without it.
 
   
+
+### Staying on air
+
+An encoder in a rack has nobody watching it, so it is never started on its own: the
+**supervisor** (`rds-master-supervisor`) starts it, and
+
+- starts it again whenever it stops, after 2 s, then 5, 10, 20, 30 - the back-off resets
+  once it has run for five minutes, and a restart from the web interface is never slowed;
+- asks it every 15 s whether it is answering, and if it has not answered for a minute -
+  hung rather than dead, which looks the same from outside - ends it and starts it again;
+- records every unexpected stop in the **audit log**, with the exit code and how long it had
+  been up, so "it randomly died" becomes "it stopped at 03:12 with exit code 3";
+- on Windows, holds the encoder in a job object, so ending the supervisor ends the encoder
+  too and never leaves one behind holding the port.
+
+The logon task, the Windows service, the tray and the instance list all start the
+supervisor. It has no console window, so there is nothing to close by accident. It writes
+`supervisor.log` and the encoder's own output to `encoder.log`, both in the data directory.
+
+Inside the encoder, a soundcard that **stalls** - the stream still reports itself active
+but stops asking for audio - is closed and reopened within seconds. A driver that wedges the
+audio thread inside a call that never returns cannot be got out of in-process, so after a
+minute the encoder exits and the supervisor starts a fresh one. Run by hand, with nothing to
+restart it, it says so instead and stays up.
+
+**Starting at boot (Windows).** Windows only lets a program in a signed-in session use MME
+or WASAPI devices, so there are two ways to run unattended:
+
+- **Session mode** (the default) starts at **sign-in**. For a box that must come back on its
+  own after a power cut, turn on automatic sign-in for that Windows account - `netplwiz`, or
+  Sysinternals Autologon, which keeps the password encrypted. The installer does not do this
+  for you: it means storing that account's password on the machine.
+- **Service mode** starts at **boot**, before anyone signs in, and Windows starts it again if
+  it ever stops. A service cannot open MME or WASAPI devices, so pick the **WDM-KS** or
+  **ASIO** version of your output in the Audio tab first.
+
+On Linux the systemd units run the supervisor with `Restart=always` as the outer layer;
+on macOS the LaunchAgent restarts the encoder if it exits.
 
 ### Several encoders from one install
 

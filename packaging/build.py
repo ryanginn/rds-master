@@ -248,8 +248,23 @@ def find_inno() -> str:
     return ""
 
 
+# Every program the Windows installer refers to. One missing used to be
+# skipped silently - the service option was offered, ticked, and installed
+# nothing, because the build machine had no pywin32 - so it is refused here.
+WINDOWS_PROGRAMS = ("rds-master.exe", "rds-master-supervisor.exe",
+                    "rds-master-tray.exe", "rds-master-service.exe")
+
+
 def build_windows() -> str:
     ver = version()
+    missing = [name for name in WINDOWS_PROGRAMS
+               if not os.path.exists(os.path.join(FROZEN, name))]
+    if missing:
+        hint = (" - install the build requirements: pip install -r "
+                "packaging/build-requirements.txt (rds-master-service.exe "
+                "needs pywin32)")
+        raise SystemExit(f"refusing to build an installer without "
+                         f"{', '.join(missing)}{hint}")
     os.makedirs(OUT, exist_ok=True)
     iss = os.path.join(HERE, "windows", "rds-master.iss")
     compiler = find_inno()

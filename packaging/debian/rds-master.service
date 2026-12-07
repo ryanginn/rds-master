@@ -17,7 +17,10 @@ User=rdsmaster
 Group=audio
 WorkingDirectory=/opt/rds-master
 Environment=RDS_DATA_DIR=/var/lib/rds-master
-ExecStart=/opt/rds-master/rds-master
+# The supervisor runs the encoder, starts it again if it stops, and ends
+# and restarts it if it stops answering. Restart=always covers the
+# supervisor itself.
+ExecStart=/opt/rds-master/rds-master-supervisor
 Restart=always
 RestartSec=5
 

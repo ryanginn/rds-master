@@ -252,10 +252,14 @@ def service_command(action: str) -> tuple:
         return _run([helper, "systemctl", action, SERVICE_SYSTEMD])
     if kind == "task":
         if action in ("stop", "restart"):
+            # The supervisor first: ending only the encoder would have it
+            # started again within seconds.
+            _run(["taskkill", "/F", "/IM", "rds-master-supervisor.exe"])
             _run(["taskkill", "/F", "/IM", "rds-master.exe"])
             if action == "stop":
                 return 0, "stopped"
             time.sleep(1.5)
+        # The task runs the supervisor, which starts the encoder.
         return _run(["schtasks", "/Run", "/TN", WINDOWS_TASK])
     if kind == "launchagent":
         label = "ie.fmdx.rdsmaster"
@@ -267,23 +271,33 @@ def service_command(action: str) -> tuple:
         _run(["launchctl", "unload", plist])
         time.sleep(1)
         return _run(["launchctl", "load", plist])
-    # Nothing registered: run the encoder beside us directly, which is what
+    # Nothing registered: run it from beside us directly, which is what
     # someone who unpacked the zip rather than running an installer will have.
+    # Through the supervisor where there is one, so it is brought back if it
+    # stops - the bare encoder only where the supervisor is missing.
+    registry_module = registry()
+    command = (registry_module.launch_command(data_directory())
+               if registry_module is not None else [])
     executable = encoder_executable()
-    if not executable:
+    if not command and not executable:
         return 1, ("The encoder was not found next to this icon, and no service "
                    "or scheduled task is registered.")
     if action in ("stop", "restart"):
         if sys.platform == "win32":
-            _run(["taskkill", "/F", "/IM", os.path.basename(executable)])
+            _run(["taskkill", "/F", "/IM", "rds-master-supervisor.exe"])
+            if executable:
+                _run(["taskkill", "/F", "/IM", os.path.basename(executable)])
         else:
-            _run(["pkill", "-f", executable])
+            _run(["pkill", "-f", "rds-master-supervisor"])
+            if executable:
+                _run(["pkill", "-f", executable])
         if action == "stop":
             return 0, "stopped"
         time.sleep(1.5)
     try:
         creation = 0x08000000 if sys.platform == "win32" else 0   # no console
-        subprocess.Popen([executable], creationflags=creation,
+        subprocess.Popen(command or [executable], creationflags=creation,
+                         stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return 0, "started"
     except OSError as exc:

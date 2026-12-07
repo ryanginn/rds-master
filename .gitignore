@@ -43,3 +43,12 @@ tests/_test_datasets.json
 # copies are of no use in the repository and a datasets.json among them would
 # carry the login and the Flask secret key.
 backups/
+
+# Written by the supervisor into the data directory, which in a
+# source checkout is this one.
+supervisor.log
+supervisor.log.1
+encoder.log
+encoder.log.1
+supervisor.pid
+supervisor.lock

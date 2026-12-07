@@ -15,7 +15,10 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/rds-master
 Environment=RDS_DATA_DIR=%h/.config/rds-master
-ExecStart=/opt/rds-master/rds-master
+# The supervisor runs the encoder, starts it again if it stops, and ends
+# and restarts it if it stops answering. Restart=always covers the
+# supervisor itself.
+ExecStart=/opt/rds-master/rds-master-supervisor
 Restart=always
 RestartSec=5
 StartLimitIntervalSec=0

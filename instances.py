@@ -296,14 +296,64 @@ def encoder_executable() -> str:
     return ""
 
 
+def supervisor_executable() -> str:
+    """The supervisor program, which keeps an encoder running."""
+    if not running_installed():
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "supervisor.py")
+    name = ("rds-master-supervisor.exe" if sys.platform == "win32"
+            else "rds-master-supervisor")
+    here = os.path.dirname(os.path.abspath(sys.executable))
+    for folder in (here, os.path.dirname(here), "/opt/rds-master"):
+        candidate = os.path.join(folder, name)
+        if os.path.exists(candidate):
+            return candidate
+    return ""
+
+
 def launch_command(data_dir: str) -> list:
-    """How to start an encoder for this data directory."""
-    executable = encoder_executable()
+    """How to start an instance: its supervisor, which starts the encoder.
+
+    Never the bare encoder. Started on its own, nothing brings it back when it
+    stops - which is how an unattended encoder ends up off air until somebody
+    notices and clicks Restart.
+    """
+    executable = supervisor_executable()
     if not executable:
         return []
     if executable.endswith(".py"):
         return [sys.executable, executable, "--data-dir", data_dir]
     return [executable, "--data-dir", data_dir]
+
+
+def supervisor_pid(data_dir: str):
+    """The pid of the supervisor running for this data directory, or None."""
+    try:
+        with open(os.path.join(data_dir, "supervisor.pid"), encoding="utf-8") as fh:
+            pid = int(fh.read().strip() or 0)
+    except (OSError, ValueError):
+        return None
+    return pid if pid and _alive(pid) else None
+
+
+def _alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            kernel = ctypes.windll.kernel32
+            handle = kernel.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            code = ctypes.c_ulong()
+            kernel.GetExitCodeProcess(handle, ctypes.byref(code))
+            kernel.CloseHandle(handle)
+            return code.value == 259                                # STILL_ACTIVE
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
 
 
 def _run(command: list) -> tuple:
@@ -382,6 +432,10 @@ def statuses(rows: list, timeout: float = 0.8) -> dict:
 
 def start(row: dict) -> tuple:
     """Start one instance, by its scheduled task where there is one."""
+    if supervisor_pid(row["data_dir"]):
+        # Already supervised. If the encoder is down, the supervisor is the one
+        # bringing it back; a second one would only fight it for the port.
+        return 0, "already running"
     if sys.platform == "win32":
         code, out = _run(["schtasks", "/Query", "/TN", task_name(row["name"])])
         if code == 0:
@@ -407,10 +461,25 @@ def stop(row: dict) -> tuple:
     would take them all down. The one to stop is the process holding this
     instance's port.
     """
-    pids = _pids_on_port(row["port"])
-    if not pids:
-        return 0, "not running"
     failures = []
+    # The supervisor first. Ending only the encoder would have the supervisor
+    # start it again within seconds; ending the supervisor also ends the
+    # encoder on Windows, where they share a job object.
+    pid = supervisor_pid(row["data_dir"])
+    if pid:
+        if sys.platform == "win32":
+            code, out = _run(["taskkill", "/F", "/PID", str(pid)])
+        else:
+            code, out = _run(["kill", str(pid)])
+        if code != 0:
+            failures.append(out or f"could not stop the supervisor {pid}")
+        for _ in range(20):
+            if not _alive(pid):
+                break
+            time.sleep(0.25)
+    pids = _pids_on_port(row["port"])
+    if not pids and not failures:
+        return 0, "stopped" if pid else "not running"
     for pid in pids:
         if sys.platform == "win32":
             code, out = _run(["taskkill", "/F", "/PID", str(pid)])

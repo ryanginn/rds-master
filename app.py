@@ -158,7 +158,7 @@ except ImportError:
     print("[Updater] updater.py not found - update functionality disabled")
 
 # --- VERSION ---
-VERSION = "v1.7"
+VERSION = "v1.8"
 
 # --- SETTINGS ---
 # Host API filtering: auto-detect based on OS, can be overridden via RDS_HOSTAPI env var
@@ -370,17 +370,28 @@ except Exception as _exc:          # pragma: no cover - never stop the air
 
 
 def audit_log(kind, action, detail="", **extra):
-    """Record an event, if the trail is available. Never raises."""
+    """Record an event, if the trail is available. Never raises.
+
+    Called from request handlers and from background threads alike. Outside a
+    request there is no request object to read the address from, and passing
+    Flask's proxy anyway made the record fail - silently, because this must
+    never raise - so every event logged from a background thread was lost.
+    """
     if audit is None:
         return
+    from flask import has_request_context
+    in_request = has_request_context()
+    who = ""
+    if in_request:
+        try:
+            who = auth_config.get("user", "") if session.get("auth") else ""
+        except Exception:
+            who = ""
     try:
-        who = auth_config.get("user", "") if session.get("auth") else ""
-    except Exception:
-        who = ""
-    try:
-        audit.record(kind, action, detail, user=who, request=request, **extra)
-    except Exception:
-        pass
+        audit.record(kind, action, detail, user=who or ("system" if not in_request else ""),
+                     request=request if in_request else None, **extra)
+    except Exception as exc:
+        print(f"[Audit] could not record '{action}': {exc}", flush=True)
 UPLOAD_FOLDER = os.path.join(DATA_DIR, 'uploads')
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'bmp'}
 
@@ -631,7 +642,11 @@ default_state = {
 }
 
 state = default_state.copy()
-resolved_cache = {"ps_dynamic": "", "ps_long_32": "", "rt_text": "", "rt_a": "", "rt_b": "", "ptyn": ""}
+# The resolved text of each field that has file or URL sources in it, as
+# resolve_sequence() builds it. Empty until the first resolution: it used to
+# start as "", which a reader could not tell from "resolved to nothing", so a
+# source that never resolved blanked the whole field.
+resolved_cache = {}
 
 # Dynamic Control Overrides - parameters controlled remotely (takes priority over state)
 dynamic_overrides = {}  # {parameter_name: override_value}
@@ -1806,6 +1821,146 @@ def apply_text_trim(text, trim_parens=False, trim_brackets=False, trim_at_semico
 
 
 
+_HTTPS_CONTEXT = None
+
+
+def https_context():
+    """The TLS context for every outbound fetch: the machine's roots and certifi's.
+
+    Neither alone is enough. A Windows machine fetches roots when it first
+    needs one, so a locked-down or new one can be missing a root every browser
+    accepts - and then every https:// source fails with "unable to get local
+    issuer certificate". certifi alone would refuse a private CA the machine
+    does trust. The WebSocket client already does this; now everything does.
+    """
+    global _HTTPS_CONTEXT
+    if _HTTPS_CONTEXT is None:
+        import ssl
+        context = ssl.create_default_context()
+        try:
+            import certifi
+            context.load_verify_locations(cafile=certifi.where())
+        except Exception as exc:
+            print(f"[HTTP] certifi not used: {exc}", flush=True)
+        _HTTPS_CONTEXT = context
+    return _HTTPS_CONTEXT
+
+
+def open_url(target, timeout=5):
+    """urllib.request.urlopen with the TLS context above."""
+    return urllib.request.urlopen(target, timeout=timeout, context=https_context())
+
+
+# --- timed sequences ---------------------------------------------------------
+# "6s: MPB R2 3s: \w"https://..."": entries with an optional "Ns:" duration,
+# some of whose text comes from a file (\r"path", \R"path" upper-cased) or a
+# URL (\w"url").
+SOURCE_RE = re.compile(r'\\([rRw])"([^"]*)"')
+TIMED_RE = re.compile(r'\s*(\d+(?:\.\d+)?)s:(.*)', re.S)
+# Separates segments that are already split and resolved. A control character
+# nothing typed or fetched can contain, so parse_smart never splits them again.
+SEG_SEP = "\x1e"
+_SLASH_SPLIT_RE = re.compile(r"\s+/\s+|\s*/(?=\s*\d+(?:\.\d+)?s:)|(?<!\d)\s*/\s*(?!\d)")
+# In a field that starts with a duration, a duration after whitespace starts a
+# new entry: "6s: MPB R2 3s: X". Only then - "the 80s: greatest hits" in a
+# plain RadioText is text, not a duration.
+_SPACE_SPLIT_RE = re.compile(r"(?<=\S)\s+(?=\d+(?:\.\d+)?s:)")
+
+
+def split_sequence(raw):
+    """A field's text as its entries, each still carrying its "Ns:" if it had one.
+
+    Source patterns are set aside first and put back afterwards, so nothing in
+    a URL or a path - slashes, or anything that looks like a duration - is ever
+    taken for sequence syntax.
+    """
+    if not raw:
+        return []
+    held = []
+
+    def hold(match):
+        held.append(match.group(0))
+        return f"\x00{len(held) - 1}\x00"
+
+    text = SOURCE_RE.sub(hold, raw)
+    parts = _SLASH_SPLIT_RE.split(text)
+    if TIMED_RE.match(text):
+        parts = [piece for part in parts for piece in _SPACE_SPLIT_RE.split(part)]
+
+    def unhold(part):
+        return re.sub("\x00(\\d+)\x00", lambda m: held[int(m.group(1))], part)
+
+    return [unhold(p) for p in parts]
+
+
+def has_source(text):
+    return bool(text) and SOURCE_RE.search(text) is not None
+
+
+# Each entry's last good resolution, by field and by the entry's own text, so
+# one entry whose source fails keeps its last value without holding the others
+# back.
+_segment_cache = {}
+
+
+def _fetch_source(kind, target):
+    """One source's text, or None if it cannot be had right now."""
+    try:
+        if kind == "w":
+            with open_url(target, timeout=2) as response:
+                content = response.read().decode("utf-8", errors="replace")
+        else:
+            with open(target, "r", encoding="utf-8-sig") as handle:
+                content = handle.read()
+    except Exception as exc:
+        print(f"[Text] {'URL' if kind == 'w' else 'File'} {target}: {exc}", flush=True)
+        return None
+    content = " ".join(content.replace(SEG_SEP, " ").split())
+    content = convert_to_ebu_latin(content)
+    return content.upper() if kind == "R" else content
+
+
+def resolve_sequence(key, raw, fetch=True):
+    """Resolve every file and URL source in a field, entry by entry.
+
+    Returns the entries joined with SEG_SEP, so parse_smart takes them as they
+    are and never reads fetched text as syntax. An entry whose source has
+    never resolved is left out, so the static entries carry on; one that has
+    resolved before keeps its last good text while its source is down.
+
+    With fetch=False nothing is fetched: only what is already known is used,
+    which is what the generator thread can afford before the first fetch.
+    """
+    entries = []
+    for entry in split_sequence(raw):
+        if not has_source(entry):
+            if entry.strip():
+                entries.append(entry)
+            continue
+        remembered = _segment_cache.get((key, entry))
+        if not fetch:
+            if remembered is not None:
+                entries.append(remembered)
+            continue
+        failed = []
+
+        def substitute(match):
+            got = _fetch_source(match.group(1), match.group(2))
+            if got is None:
+                failed.append(match.group(2))
+                return ""
+            return got
+
+        resolved = SOURCE_RE.sub(substitute, entry)
+        if failed:
+            if remembered is not None:
+                entries.append(remembered)
+            continue
+        _segment_cache[(key, entry)] = resolved
+        entries.append(resolved)
+    return SEG_SEP + SEG_SEP.join(entries) if entries else ""
+
+
 def parse_text_source(text, cached_value=""):
     """Parse text with dynamic sources (file/URL patterns).
 
@@ -1836,7 +1991,7 @@ def parse_text_source(text, cached_value=""):
             def url_repl(m):
                 nonlocal failed
                 try:
-                    with urllib.request.urlopen(m.group(1), timeout=2) as r:
+                    with open_url(m.group(1), timeout=2) as r:
                         content = r.read().decode('utf-8').strip()
                         return convert_to_ebu_latin(content)
                 except Exception as e:
@@ -1864,11 +2019,10 @@ def text_updater_loop():
     while True:
         if state["running"]:
             for k in ["ps_dynamic", "ps_long_32", "rt_text", "rt_a", "rt_b", "ptyn"]:
-                if k in state and "\\" in state[k]:
-                    # Pass current cached value so parse_text_source can return it on error
-                    result = parse_text_source(state[k], resolved_cache.get(k, ""))
-                    if result is not None:  # Only update if parse succeeded
-                        resolved_cache[k] = result
+                if k in state and has_source(state[k]):
+                    # Entry by entry: one source failing keeps its own last
+                    # good text and does not hold back the other entries.
+                    resolved_cache[k] = resolve_sequence(k, state[k], fetch=True)
         time.sleep(4.0)
 
 def monitor_pusher_loop():
@@ -2066,7 +2220,7 @@ def dynamic_control_loop():
                     req = urllib.request.Request(url)
                     req.add_header('User-Agent', 'RDS-Encoder-Dynamic-Control/1.0')
 
-                    with urllib.request.urlopen(req, timeout=5) as response:
+                    with open_url(req, timeout=5) as response:
                         json_data = json.loads(response.read().decode('utf-8'))
 
                     # print(f"[DYNAMIC CONTROL] Rule {idx}: JSON fetched successfully", flush=True)
@@ -3149,16 +3303,16 @@ class RDSScheduler:
 
     def get_text(self, key):
         val = get_effective_value(key) if key in ["ptyn"] else state.get(key, "")
-        result = resolved_cache.get(key, val) if "\\" in val else val
-
-        # Safety fallback: if result still contains URL/file patterns (shouldn't happen
-        # but protects against UTF-8 errors), strip them to prevent garbled output
-        if "\\" in result and ("\\r\"" in result or "\\w\"" in result or "\\R\"" in result):
-            # Strip any remaining pattern syntax as last resort
-            result = re.sub(r'\\[rRw]"[^"]+"', '', result).strip()
-            if not result:
-                # If stripping left nothing, return cached value or empty
-                result = resolved_cache.get(key, "")
+        if has_source(val):
+            # Resolved by text_updater_loop, entry by entry. Before the first
+            # pass - or when not on air - only what is already known is used,
+            # without fetching anything on this thread: the static entries go
+            # out and an unresolved source is left out, never sent as text.
+            result = resolved_cache.get(key)
+            if result is None:
+                result = resolve_sequence(key, val, fetch=False)
+        else:
+            result = val
 
         # Date/time placeholders: \HR\, \MN\, \S\, \DD\, \MO\, \YYYY\, \YY\, ...
         result = apply_time_placeholders(result)
@@ -3203,7 +3357,7 @@ class RDSScheduler:
 
         if source_type == "url":
             req = urllib.request.Request(content, headers={'User-Agent': 'RDS-Encoder/1.0'})
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with open_url(req, timeout=5) as resp:
                 return resp.read().decode('utf-8', errors='replace').strip()
 
         if source_type == "json":
@@ -3213,7 +3367,7 @@ class RDSScheduler:
             hide_if_blank = msg.get("json_hide_if_blank", False)
 
             req = urllib.request.Request(content, headers={'User-Agent': 'RDS-Encoder/1.0'})
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with open_url(req, timeout=5) as resp:
                 response_bytes = resp.read()
                 try:
                     response_text = response_bytes.decode('utf-8')
@@ -3778,7 +3932,7 @@ class RDSScheduler:
                 if url and field1_path:
                     import urllib.request
                     req = urllib.request.Request(url, headers={'User-Agent': 'RDS-Encoder/1.0'})
-                    with urllib.request.urlopen(req, timeout=5) as resp:
+                    with open_url(req, timeout=5) as resp:
                         response_bytes = resp.read()
                         try:
                             response_text = response_bytes.decode('utf-8')
@@ -4179,7 +4333,7 @@ class RDSScheduler:
                             result = f.read().strip()
                     else:  # url
                         req = _ur.Request(content, headers={"User-Agent": "RDS-Encoder/1.0"})
-                        with _ur.urlopen(req, timeout=5) as resp:
+                        with open_url(req, timeout=5) as resp:
                             result = resp.read().decode("utf-8", errors="replace").strip()
                     self._ert_content_cache[msg_id] = result
                     self.ert_msg_last_good[msg_id] = result
@@ -4353,7 +4507,14 @@ class RDSScheduler:
 
     def parse_smart(self, raw, width, center):
         seq = []
-        parts = self.SEQ_SPLIT_RE.split(raw) if raw else []
+        if raw and SEG_SEP in raw:
+            # Already split and resolved (resolve_sequence): fetched text is
+            # text, and must not be split again however many slashes it has.
+            parts = [p for p in raw.split(SEG_SEP) if p.strip()]
+            if not any(self.TIMED_ENTRY_RE.match(p) for p in parts):
+                raw = " / ".join(p.strip() for p in parts)
+        else:
+            parts = split_sequence(raw) if raw else []
         # Treat this as a timed sequence when ANY entry carries a timing token, not just
         # the first. Anchoring on the first entry meant a leading date or plain-text entry
         # hid the "Ns:" on every later entry, which then went to air literally.
@@ -6790,6 +6951,7 @@ class RDSDSP:
             print(f"[DSP] callback exception: {e}", flush=True)
 
     def callback_duplex(self, indata, outdata, frames, time_info, status):
+        self.last_callback = time.time()
         if status.output_underflow:
             print("[DSP] output underflow", flush=True)
         try:
@@ -6798,6 +6960,7 @@ class RDSDSP:
             self._callback_failed(outdata, e)
 
     def callback_output(self, outdata, frames, time_info, status):
+        self.last_callback = time.time()
         if status.output_underflow:
             print("[DSP] output underflow", flush=True)
         try:
@@ -6848,7 +7011,63 @@ def _resolve_device(idx, want_name, output=True):
     return idx
 
 
+# No callback for this long, with the stream still reporting itself active,
+# means the device has stalled: close it and open it again.
+AUDIO_STALL_SECONDS = 5.0
+# The audio loop itself not moving for this long means it is stuck inside the
+# driver - a close or a reopen that never returns. Nothing in this process can
+# get it out of there.
+AUDIO_WEDGED_SECONDS = 60.0
+# When the audio loop last did anything. 0 while it is not running.
+_audio_beat = 0.0
+
+
+def _audio_alive():
+    global _audio_beat
+    _audio_beat = time.time()
+
+
+def audio_watchdog():
+    """End the process when the audio loop is wedged inside the driver.
+
+    Only under a supervisor, which starts a fresh process - and a fresh
+    PortAudio - straight away. Run by hand there is nobody to do that, so it is
+    logged and the loop is left to come back on its own if it can: exiting
+    would take the station off air for good.
+    """
+    warned = False
+    while True:
+        time.sleep(5.0)
+        if not state.get("running") or not _audio_beat:
+            warned = False
+            continue
+        stuck = time.time() - _audio_beat
+        if stuck < AUDIO_WEDGED_SECONDS:
+            warned = False
+            continue
+        monitor_data["audio_ok"] = False
+        message = (f"the audio output has been stuck inside the driver for "
+                   f"{int(stuck)} s")
+        if under_service_manager():
+            print(f"[Audio] {message} - restarting the encoder", flush=True)
+            audit_log("system", "audio driver stuck",
+                      message + "; the encoder is being restarted")
+            save_config()
+            os._exit(3)
+        if not warned:
+            warned = True
+            print(f"[Audio] {message}, and nothing is supervising this process "
+                  "to restart it. Install it with the installer, or run "
+                  "rds-master-supervisor, so it recovers on its own.", flush=True)
+            audit_log("system", "audio driver stuck", message +
+                      "; not supervised, so not restarted")
+
+
+threading.Thread(target=audio_watchdog, daemon=True, name="audio-watchdog").start()
+
+
 def run_audio():
+    global _audio_beat
     import gc, sys
     gc.collect()                    # collect any cycles before freezing
     try:
@@ -6857,7 +7076,24 @@ def run_audio():
         pass                        # gc.freeze() requires Python 3.7+
     gc.disable()                    # prevent GC pauses from dropping the callback deadline
     sys.setswitchinterval(0.001)    # 1 ms GIL slice — audio thread wins the GIL faster
-    engine = RDSDSP()
+    _audio_alive()
+    # If this fails the thread used to die on the spot, with the encoder still
+    # saying it was on air and nothing coming out. Keep trying instead.
+    engine = None
+    while engine is None and state["running"]:
+        try:
+            engine = RDSDSP()
+        except Exception as exc:
+            print(f"[Audio] engine failed to start: {exc} - retrying in 5s", flush=True)
+            monitor_data["audio_ok"] = False
+            for _ in range(50):
+                if not state["running"]:
+                    break
+                _audio_alive()
+                time.sleep(0.1)
+    if engine is None:
+        _audio_beat = 0.0
+        return
 
     # Remember the device names so we can find them again after a hotplug -
     # PortAudio renumbers devices when one disappears and comes back.
@@ -6867,6 +7103,7 @@ def run_audio():
     backoff = 1.0
     while state["running"]:
         opened_at = time.time()
+        _audio_alive()
         try:
             sd_out = _resolve_device(state["device_out_idx"], want_out_name, output=True)
             sd_in = (_resolve_device(state["device_in_idx"], want_in_name, output=False)
@@ -6890,9 +7127,17 @@ def run_audio():
                 print(f"[Audio] stream open on device {sd_out}", flush=True)
                 monitor_data["audio_ok"] = True
                 backoff = 1.0
+                engine.last_callback = time.time()
                 while state["running"]:
+                    _audio_alive()
                     if not stream.active:
                         raise RuntimeError("stream went inactive (device removed?)")
+                    # Active but silent: the driver has stopped asking for
+                    # audio. Nothing reports that, so it is timed here.
+                    silent = time.time() - getattr(engine, "last_callback", time.time())
+                    if silent > AUDIO_STALL_SECONDS:
+                        raise RuntimeError(f"the device stopped asking for audio "
+                                           f"{silent:.0f}s ago (stalled)")
                     sd.sleep(100)
             if not state["running"]:
                 break
@@ -6908,12 +7153,14 @@ def run_audio():
             _reinit_portaudio()
             end = time.time() + backoff
             while state["running"] and time.time() < end:
+                _audio_alive()
                 time.sleep(0.1)
             backoff = min(backoff * 2, 15.0)
 
     print("[Audio] stopped", flush=True)
     monitor_data["audio_ok"] = False
     state["running"] = False
+    _audio_beat = 0.0
 
 # --- UI ---
 @app.route('/')
@@ -7418,7 +7665,7 @@ def fetch_json_structure():
 
     try:
         req = urllib.request.Request(url, headers={'User-Agent': 'RDS-Encoder/1.0'})
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_url(req, timeout=5) as resp:
             # Read response and decode as UTF-8 (strict to preserve special chars like ä, ö, etc.)
             response_bytes = resp.read()
             try:
@@ -7490,7 +7737,7 @@ def resolve_content():
                 resolved = f.read().strip()
         elif source_type == 'url':
             req = urllib.request.Request(content, headers={'User-Agent': 'RDS-Encoder/1.0'})
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with open_url(req, timeout=5) as resp:
                 resolved = resp.read().decode('utf-8', errors='replace').strip()
         elif source_type == 'json':
             # Fetch JSON and extract fields
@@ -7501,7 +7748,7 @@ def resolve_content():
             hide_if_blank = data.get('json_hide_if_blank', False)
             
             req = urllib.request.Request(url, headers={'User-Agent': 'RDS-Encoder/1.0'})
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with open_url(req, timeout=5) as resp:
                 response_bytes = resp.read()
                 try:
                     response_text = response_bytes.decode('utf-8')
@@ -7787,7 +8034,7 @@ def fetch_json_for_dynamic_control():
         req.add_header('User-Agent', 'RDS-Encoder-Dynamic-Control/1.0')
         
         try:
-            with urllib.request.urlopen(req, timeout=10) as response:
+            with open_url(req, timeout=10) as response:
                 content = response.read().decode('utf-8')
                 json_data = json.loads(content)
                 return jsonify({'success': True, 'data': json_data})
@@ -7894,7 +8141,7 @@ def import_custom_groups():
 
             import urllib.request
             try:
-                with urllib.request.urlopen(url, timeout=10) as response:
+                with open_url(url, timeout=10) as response:
                     content = response.read().decode('utf-8')
                     # Try to parse as JSON first
                     try:

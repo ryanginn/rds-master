@@ -82,8 +82,10 @@ Name: "{group}\RDS Master web interface"; Filename: "{code:GetWebUrl}"; \
 
 [Run]
 ; Session mode: a scheduled task, which can run at logon without a service.
+; It runs the supervisor, not the encoder: the supervisor starts the encoder,
+; starts it again whenever it stops, and ends and restarts it if it hangs.
 Filename: "schtasks"; \
-  Parameters: "/Create /F /TN ""RDS Master encoder"" /TR ""\""{app}\rds-master.exe\"""" /SC ONLOGON /RL HIGHEST"; \
+  Parameters: "/Create /F /TN ""RDS Master encoder"" /TR ""\""{app}\rds-master-supervisor.exe\"""" /SC ONLOGON /RL HIGHEST"; \
   Flags: runhidden; Tasks: session; StatusMsg: "Setting the encoder to start at logon..."
 
 Filename: "schtasks"; \
@@ -99,14 +101,22 @@ Filename: "{app}\rds-master-service.exe"; Parameters: "remove"; \
 Filename: "{app}\rds-master-service.exe"; Parameters: "--startup=auto install"; \
   Flags: runhidden skipifdoesntexist; Tasks: service; \
   StatusMsg: "Installing the Windows service..."
+; If the service ever stops on its own, Windows starts it again: after 5 s,
+; then 10 s, then every 30 s, and the count resets after a day. failureflag
+; makes that apply to a service that stops with an error code as well as one
+; that crashes.
+Filename: "sc"; Parameters: "failure RDSMaster reset= 86400 actions= restart/5000/restart/10000/restart/30000"; \
+  Flags: runhidden; Tasks: service
+Filename: "sc"; Parameters: "failureflag RDSMaster 1"; \
+  Flags: runhidden; Tasks: service
 Filename: "sc"; Parameters: "start RDSMaster"; \
   Flags: runhidden; Tasks: service; StatusMsg: "Starting the service..."
 
-; Start it now rather than waiting for the next logon. Service mode has already
-; been started by sc above, so this would be a second copy fighting for the port.
-Filename: "{app}\rds-master.exe"; \
-  Flags: nowait runhidden; Check: not WizardIsTaskSelected('service'); \
-  StatusMsg: "Starting the encoder..."
+; Start it now rather than waiting for the next logon - by running the logon
+; task, so it starts exactly the way it will at every logon. Service mode has
+; already been started by sc above.
+Filename: "schtasks"; Parameters: "/Run /TN ""RDS Master encoder"""; \
+  Flags: runhidden; Tasks: session; StatusMsg: "Starting the encoder..."
 
 Filename: "{app}\rds-master-tray.exe"; \
   Flags: nowait runhidden; Tasks: tray; StatusMsg: "Starting the tray icon..."
@@ -248,6 +258,10 @@ var
   Code: Integer;
 begin
   Exec('sc', 'stop RDSMaster', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  // The supervisor first: left running, it would start the encoder again the
+  // moment it is stopped below, and the files would still be in use.
+  Exec('taskkill', '/F /IM rds-master-supervisor.exe', '', SW_HIDE,
+       ewWaitUntilTerminated, Code);
   Exec('schtasks', '/End /TN "RDS Master encoder"', '', SW_HIDE,
        ewWaitUntilTerminated, Code);
   Exec('schtasks', '/End /TN "RDS Master tray"', '', SW_HIDE,
