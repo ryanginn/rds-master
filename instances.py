@@ -377,8 +377,98 @@ def register_autostart(row: dict) -> tuple:
     if not command:
         return 1, "the encoder was not found next to this program"
     quoted = " ".join(f'\\"{part}\\"' for part in command)
-    return _run(["schtasks", "/Create", "/F", "/TN", task_name(row["name"]),
-                 "/TR", quoted, "/SC", "ONLOGON", "/RL", "HIGHEST"])
+    code, out = _run(["schtasks", "/Create", "/F", "/TN", task_name(row["name"]),
+                      "/TR", quoted, "/SC", "ONLOGON", "/RL", "HIGHEST"])
+    if code != 0:
+        return code, out
+    fixed, why = harden_task(task_name(row["name"]), priority=ENCODER_TASK_PRIORITY)
+    return (0, out) if fixed == 0 else (fixed, why)
+
+
+# ---------------------------------------------------------------------------
+# Scheduled tasks that run for ever
+# ---------------------------------------------------------------------------
+
+# Task Scheduler's own numbering: 4 is a normal-priority process. A task made
+# with schtasks gets 7, below normal, which is no place for real-time audio.
+ENCODER_TASK_PRIORITY = 4
+TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+
+
+def harden_settings(xml_text: str, priority=None) -> str:
+    """A task's XML with the settings an always-on program needs.
+
+    `schtasks /Create` has no switch for any of these, and its defaults end an
+    encoder: Windows stops the task after 72 hours - killing the supervisor and
+    the encoder with it, with nothing left to restart them - and stops it, or
+    never starts it, on battery power, which a box on a UPS can report.
+
+    Only <Settings> is touched: the trigger and the account the task runs as
+    stay exactly as schtasks made them.
+    """
+    import xml.etree.ElementTree as ET
+
+    ET.register_namespace("", TASK_NS)
+    root = ET.fromstring(xml_text)
+    ns = "{" + TASK_NS + "}"
+    settings = root.find(ns + "Settings")
+    if settings is None:
+        settings = ET.SubElement(root, ns + "Settings")
+
+    def put(tag, value):
+        node = settings.find(ns + tag)
+        if node is None:
+            node = ET.SubElement(settings, ns + tag)
+        node.text = value
+        return node
+
+    put("ExecutionTimeLimit", "PT0S")              # no time limit
+    put("DisallowStartIfOnBatteries", "false")
+    put("StopIfGoingOnBatteries", "false")
+    if priority is not None:
+        put("Priority", str(int(priority)))
+    # Should the supervisor itself ever exit with an error, have Windows start
+    # it again rather than leave the station off air until the next logon.
+    restart = settings.find(ns + "RestartOnFailure")
+    if restart is None:
+        restart = ET.SubElement(settings, ns + "RestartOnFailure")
+    for child in list(restart):
+        restart.remove(child)
+    ET.SubElement(restart, ns + "Interval").text = "PT1M"
+    ET.SubElement(restart, ns + "Count").text = "999"
+    return ET.tostring(root, encoding="unicode")
+
+
+def harden_task(name: str, priority=None) -> tuple:
+    """Rewrite an existing scheduled task with harden_settings(). Windows only."""
+    if sys.platform != "win32":
+        return 0, ""
+    try:
+        done = subprocess.run(["schtasks", "/Query", "/TN", name, "/XML"],
+                              capture_output=True, timeout=45)
+    except Exception as exc:
+        return 1, f"could not read the task {name!r}: {exc}"
+    if done.returncode != 0:
+        return done.returncode, f"could not read the task {name!r}"
+    raw = done.stdout
+    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else \
+        raw.decode("utf-8", errors="replace")
+    try:
+        fixed = harden_settings(text, priority)
+    except Exception as exc:
+        return 1, f"could not change the task {name!r}: {exc}"
+    import tempfile
+
+    handle, path = tempfile.mkstemp(suffix=".xml")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-16") as fh:
+            fh.write('<?xml version="1.0" encoding="UTF-16"?>\n' + fixed)
+        return _run(["schtasks", "/Create", "/F", "/TN", name, "/XML", path])
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def unregister_autostart(row: dict) -> tuple:
@@ -672,7 +762,8 @@ def describe() -> str:
 # ---------------------------------------------------------------------------
 
 COMMANDS = ("--list-instances", "--add-instance", "--remove-instance",
-            "--instance-port", "--instance-password", "--provision")
+            "--instance-port", "--instance-password", "--provision",
+            "--harden-task")
 
 
 def wanted(argv: list) -> bool:
@@ -705,6 +796,13 @@ def cli(argv: list) -> int:
     if "--list-instances" in argv:
         print(describe())
         return 0
+
+    name = _value(argv, "--harden-task")
+    if name:
+        priority = _value(argv, "--priority")
+        code, out = harden_task(name, int(priority) if priority else None)
+        print(out or ("done" if code == 0 else "failed"))
+        return code
 
     name = _value(argv, "--add-instance")
     if name:
@@ -764,104 +862,3 @@ def cli(argv: list) -> int:
 
 if __name__ == "__main__":
     sys.exit(cli(sys.argv[1:]))
-
-
-
-# ---------------------------------------------------------------------------
-# Command line
-# ---------------------------------------------------------------------------
-
-COMMANDS = ("--list-instances", "--add-instance", "--remove-instance",
-            "--instance-port", "--instance-password", "--provision")
-
-
-def wanted(argv: list) -> bool:
-    """Whether these arguments are for the registry rather than the encoder."""
-    return any(str(a).split("=", 1)[0] in COMMANDS for a in argv)
-
-
-def _value(argv: list, flag: str, default=None):
-    for index, item in enumerate(argv):
-        if item == flag and index + 1 < len(argv):
-            return argv[index + 1]
-        if item.startswith(flag + "="):
-            return item.split("=", 1)[1]
-    return default
-
-
-def cli(argv: list) -> int:
-    """Run one registry command. Returns the exit status.
-
-    Used by the installer, which has no business reimplementing any of this,
-    and by anyone at a prompt:
-
-        rds-master --list-instances
-        rds-master --add-instance "Studio 2" --port 5001
-        rds-master --instance-port "Studio 2" --port 5002
-        rds-master --instance-password "Studio 2" --user admin --password x
-        rds-master --remove-instance "Studio 2"
-        rds-master --provision 3 --base-port 5000
-    """
-    if "--list-instances" in argv:
-        print(describe())
-        return 0
-
-    name = _value(argv, "--add-instance")
-    if name:
-        port = _value(argv, "--port")
-        row, message = add(name, port=int(port) if port else None,
-                           autostart="--no-autostart" not in argv,
-                           seed_from=_value(argv, "--copy-from"))
-        print(message)
-        if row and "--start" in argv:
-            code, out = start(row)
-            print(out or ("started" if code == 0 else "could not start"))
-        return 0 if row else 1
-
-    name = _value(argv, "--remove-instance")
-    if name:
-        ok, message = remove(name, delete_data="--delete-data" in argv)
-        print(message)
-        return 0 if ok else 1
-
-    name = _value(argv, "--instance-port")
-    if name:
-        row = find(name)
-        if row is None:
-            print(f"there is no instance called {name!r}")
-            return 1
-        port = _value(argv, "--port")
-        if not port:
-            print("--port is needed")
-            return 1
-        problem = set_port(row["data_dir"], int(port), _value(argv, "--host"))
-        print(problem or f"{row['name']} will use port {port} when it restarts")
-        return 1 if problem else 0
-
-    name = _value(argv, "--instance-password")
-    if name:
-        row = find(name)
-        if row is None:
-            print(f"there is no instance called {name!r}")
-            return 1
-        problem = set_password(row["data_dir"], _value(argv, "--user"),
-                               _value(argv, "--password"))
-        print(problem or f"{row['name']}: sign-in details changed, "
-                         "and take effect when it restarts")
-        return 1 if problem else 0
-
-    count = _value(argv, "--provision")
-    if count:
-        base = _value(argv, "--base-port", str(DEFAULT_PORT))
-        for line in provision(int(count), int(base),
-                              autostart="--no-autostart" not in argv):
-            print(line)
-        return 0
-
-    print("nothing to do - try --list-instances")
-    return 1
-
-
-if __name__ == "__main__":
-    sys.exit(cli(sys.argv[1:]))
-

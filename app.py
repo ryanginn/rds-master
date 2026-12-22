@@ -158,7 +158,7 @@ except ImportError:
     print("[Updater] updater.py not found - update functionality disabled")
 
 # --- VERSION ---
-VERSION = "v1.8"
+VERSION = "v1.8.1"
 
 # --- SETTINGS ---
 # Host API filtering: auto-detect based on OS, can be overridden via RDS_HOSTAPI env var
@@ -7071,10 +7071,21 @@ def run_audio():
     import gc, sys
     gc.collect()                    # collect any cycles before freezing
     try:
-        gc.freeze()                 # freeze all existing objects (Flask/SocketIO framework)
+        # Move everything loaded so far (Flask, SocketIO, numpy) out of the
+        # collector's sight, so the collections that do run only look at new
+        # objects and stay short.
+        gc.freeze()
     except AttributeError:
         pass                        # gc.freeze() requires Python 3.7+
-    gc.disable()                    # prevent GC pauses from dropping the callback deadline
+    # The collector stays ON. It used to be switched off here to keep pauses
+    # away from the audio callback, and never switched back on - so every
+    # reference cycle the process made from then on was kept for good. Each
+    # URL fetch for a text source leaves ~6 KB of them and each web request
+    # ~1.4 KB: with a source polled every 4 s that is gigabytes over a few
+    # days, until the web server cannot start a thread and stops answering.
+    # With the freeze above, a collection here measured at most ~1.2 ms,
+    # against a 2048-sample block of ~10.7 ms at 192 kHz.
+    gc.enable()
     sys.setswitchinterval(0.001)    # 1 ms GIL slice — audio thread wins the GIL faster
     _audio_alive()
     # If this fails the thread used to die on the spot, with the encoder still

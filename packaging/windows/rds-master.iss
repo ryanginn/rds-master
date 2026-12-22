@@ -87,10 +87,22 @@ Name: "{group}\RDS Master web interface"; Filename: "{code:GetWebUrl}"; \
 Filename: "schtasks"; \
   Parameters: "/Create /F /TN ""RDS Master encoder"" /TR ""\""{app}\rds-master-supervisor.exe\"""" /SC ONLOGON /RL HIGHEST"; \
   Flags: runhidden; Tasks: session; StatusMsg: "Setting the encoder to start at logon..."
+; schtasks has no switch for these, and its defaults took encoders off air:
+; Windows ended the task after 72 hours - the supervisor and the encoder with
+; it, and nothing left to start them again - and stops it on battery power,
+; which a box on a UPS can report. This removes the time limit and the
+; battery conditions, runs it at normal rather than below-normal priority,
+; and has Windows restart it if it ever exits with an error.
+Filename: "{app}\rds-master.exe"; \
+  Parameters: "--harden-task ""RDS Master encoder"" --priority 4"; \
+  Flags: runhidden; Tasks: session
 
 Filename: "schtasks"; \
   Parameters: "/Create /F /TN ""RDS Master tray"" /TR ""\""{app}\rds-master-tray.exe\"""" /SC ONLOGON"; \
   Flags: runhidden; Tasks: tray; StatusMsg: "Setting the tray icon to start at logon..."
+; The same 72-hour limit would take the tray icon away too.
+Filename: "{app}\rds-master.exe"; Parameters: "--harden-task ""RDS Master tray"""; \
+  Flags: runhidden; Tasks: tray
 
 ; Service mode. The wrapper is only in the build when pywin32 was there
 ; when it was made, so the step is skipped rather than failing without it.
